@@ -24,10 +24,11 @@ import (
 
 type Config struct {
 	Match struct {
-		Tendency   int `json:"tendency"`   // correct result (group 1/X/2; KO = who advances)
-		Exact      int `json:"exact"`      // exact reference score
-		TotalGoals int `json:"totalGoals"` // correct total goals
-		GoalDiff   int `json:"goalDiff"`   // correct goal difference
+		Tendency             int  `json:"tendency"`   // correct result (group 1/X/2; KO = who advances)
+		Exact                int  `json:"exact"`      // exact reference score
+		TotalGoals           int  `json:"totalGoals"` // correct total goals
+		GoalDiff             int  `json:"goalDiff"`   // correct goal difference
+		PenaltyAwareTendency bool `json:"penaltyAwareTendency"` // opt-in v3: split KO Tendency into advancer (2) + correct decision mode (1); zero accuracy on mode mismatch
 	} `json:"match"`
 	Forecast struct {
 		GroupPosition     int            `json:"groupPosition"`     // per exact final position
@@ -163,6 +164,65 @@ func scoreValues(cfg Config, m MatchResult, p TipPrediction) tipComponents {
 	return r
 }
 
+// actualMode returns "PENS" when a KO match was decided on a penalty
+// shootout (FT a draw AND ET also a draw or unset), and "REG" otherwise.
+// Per spec we don't distinguish regulation from extra time for fairness —
+// only "was a shootout the decider" matters. Returns "" for group stage.
+func actualMode(m MatchResult) string {
+	if m.Stage == "group" {
+		return ""
+	}
+	if m.FtH == m.FtA && m.EtH == m.EtA {
+		return "PENS"
+	}
+	return "REG"
+}
+
+// predictedMode mirrors actualMode for the user's tip. A predicted FT draw
+// with no/drawn ET means "expects penalties"; anything else means "expects
+// to be decided in 90' or extra time".
+func predictedMode(p TipPrediction) string {
+	if p.FtH == p.FtA && p.EtH == p.EtA {
+		return "PENS"
+	}
+	return "REG"
+}
+
+// applyPenaltyAware post-processes the legacy scoreValues output when the
+// v3 flag is on. For KO matches:
+//
+//   - Tendency splits into advancer (2 pts) + correct mode (1 pt).
+//     Right advancer but wrong mode = 2 pts. Wrong advancer = 0.
+//   - Mode mismatch (refinement R1) zeros accuracy components
+//     (Exact, TotalGoals, GoalDiff). GdDev (tiebreaker) is unchanged.
+//
+// Group stage is a no-op. Flag off is a no-op. The legacy shape of r is
+// preserved otherwise, so the existing max-6 invariant is upheld by
+// construction (advancer 2 + mode 1 <= 3 <= Tendency with default Tendency=3).
+func applyPenaltyAware(cfg Config, m MatchResult, p TipPrediction, r tipComponents) tipComponents {
+	if !cfg.Match.PenaltyAwareTendency || m.Stage == "group" {
+		return r // legacy: pass through unchanged
+	}
+	modeMatch := actualMode(m) == predictedMode(p)
+	advancerCorrect := m.Advancer != "" && m.Advancer == p.Advancer
+
+	out := r // copy by value
+	if advancerCorrect {
+		out.Tendency = 2
+		if modeMatch {
+			out.Tendency = cfg.Match.Tendency // = 3 default; = Tendency in general
+		}
+	} else {
+		out.Tendency = 0
+	}
+	if !modeMatch {
+		out.Exact = 0
+		out.TotalGoals = 0
+		out.GoalDiff = 0
+	}
+	return out
+}
+
 func scoreTip(cfg Config, match, tip *core.Record) tipComponents {
 	if match.GetString("stage") != "group" {
 		home := match.GetString("homeTeam")
@@ -172,23 +232,22 @@ func scoreTip(cfg Config, match, tip *core.Record) tipComponents {
 			return tipComponents{}
 		}
 	}
-	return scoreValues(cfg,
-		MatchResult{
-			Stage:    match.GetString("stage"),
-			FtH:      match.GetInt("ftHome"),
-			FtA:      match.GetInt("ftAway"),
-			EtH:      match.GetInt("etHome"),
-			EtA:      match.GetInt("etAway"),
-			Advancer: match.GetString("advancer"),
-		},
-		TipPrediction{
-			FtH:      tip.GetInt("ftHome"),
-			FtA:      tip.GetInt("ftAway"),
-			EtH:      tip.GetInt("etHome"),
-			EtA:      tip.GetInt("etAway"),
-			Advancer: tip.GetString("advancer"),
-		},
-	)
+	m := MatchResult{
+		Stage:    match.GetString("stage"),
+		FtH:      match.GetInt("ftHome"),
+		FtA:      match.GetInt("ftAway"),
+		EtH:      match.GetInt("etHome"),
+		EtA:      match.GetInt("etAway"),
+		Advancer: match.GetString("advancer"),
+	}
+	p := TipPrediction{
+		FtH:      tip.GetInt("ftHome"),
+		FtA:      tip.GetInt("ftAway"),
+		EtH:      tip.GetInt("etHome"),
+		EtA:      tip.GetInt("etAway"),
+		Advancer: tip.GetString("advancer"),
+	}
+	return applyPenaltyAware(cfg, m, p, scoreValues(cfg, m, p))
 }
 
 // ---- Group standings (final, from finalized group matches) ----
