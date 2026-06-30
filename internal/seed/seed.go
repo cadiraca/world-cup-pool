@@ -364,12 +364,18 @@ func ApplyFIFARankings(app core.App) error {
 // Max 6 per game (group 1/X/2, KO = who advances; no separate advancer / ET
 // bonus). Forecast: exact group position (+ perfect bonus), +advance per
 // correctly-predicted advancer, escalating KO rounds.
+//
+// v3: penaltyAwareTendency splits KO Tendency into 2 pts advancer + 1 pt
+// correct decision mode (REG vs PENS), and zeros accuracy on mode mismatch.
+// Per-league custom configs without this key remain on the legacy rule
+// (Go zero-value: false). Set true to opt in.
 const DefaultScoringConfig = `{
   "match": {
     "tendency": 3,
     "exact": 1,
     "totalGoals": 1,
-    "goalDiff": 1
+    "goalDiff": 1,
+    "penaltyAwareTendency": true
   },
   "forecast": {
     "groupPosition": 1,
